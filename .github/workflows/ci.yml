@@ -1,0 +1,245 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PLUGIN_DIR: plugins/BetterApiBundle
+  DB_HOST: 127.0.0.1
+  DB_USER: root
+  DB_PASSWD: ''
+  DB_NAME: mautictest
+  PHPCS_VERSION: 4.0.4
+  PHPCS_SHA256: 4b010cd21d8bc8a17e2504792e3c77ef8259126f24caf7eafe7eddef1fa871e9
+  INFECTION_VERSION: 0.35.12
+  INFECTION_SHA256: b7e9a28e23daf8178c80bb768bc3fd12047e92ef16ea5724af432314a4c01964
+  INFECTION_THREADS: 4
+
+jobs:
+  latest:
+    name: Latest Mautic 7.2 and 7.3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version72: ${{ steps.find.outputs.version72 }}
+      version73: ${{ steps.find.outputs.version73 }}
+    steps:
+      - name: Find the latest releases
+        id: find
+        run: |
+          for minor in 7.2 7.3; do
+            version="$(git ls-remote --tags --refs https://github.com/mautic/mautic.git "refs/tags/${minor}.*" | sed 's#.*refs/tags/##' | grep -E "^${minor/./\\.}\.[0-9]+$" | sort -V | tail -n 1)"
+            test -n "${version}"
+            echo "version${minor/./}=${version}" >> "${GITHUB_OUTPUT}"
+          done
+
+  tests:
+    name: Tests on Mautic ${{ matrix.mautic }}, PHP ${{ matrix.php }}
+    needs: latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mautic: '7.2.0'
+            php: '8.3'
+          - mautic: ${{ needs.latest.outputs.version72 }}
+            php: '8.2'
+          - mautic: ${{ needs.latest.outputs.version72 }}
+            php: '8.4'
+          - mautic: ${{ needs.latest.outputs.version73 }}
+            php: '8.2'
+          - mautic: ${{ needs.latest.outputs.version73 }}
+            php: '8.3'
+          - mautic: ${{ needs.latest.outputs.version73 }}
+            php: '8.4'
+    services:
+      database:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: mautictest
+        ports:
+          - 3306
+        options: >-
+          --tmpfs=/var/lib/mysql
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Check out Mautic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: mautic/mautic
+          ref: ${{ matrix.mautic }}
+          persist-credentials: false
+
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ${{ env.PLUGIN_DIR }}
+          persist-credentials: false
+
+      - name: Set up Mautic
+        uses: ./plugins/BetterApiBundle/.github/actions/setup-mautic
+        with:
+          php-version: ${{ matrix.php }}
+
+      - name: Build Mautic's stylesheet
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: php bin/console sass:build --env=test
+
+      - name: PHPUnit
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: php bin/phpunit -c "${PLUGIN_DIR}/phpunit.xml.dist"
+
+      - name: Gherkin features (Codeception)
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: php bin/codecept run -c "${PLUGIN_DIR}/codeception.yml" --no-colors
+
+      - name: Plugin on a production install without a table prefix
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: |
+          rm -f config/local.php
+          mysql --protocol=tcp -h "${DB_HOST}" -P "${DB_PORT}" -u "${DB_USER}" -e 'CREATE DATABASE mauticinstall'
+          php bin/console mautic:install http://localhost --env=prod --no-interaction --force \
+            --db_driver=pdo_mysql --db_host="${DB_HOST}" --db_port="${DB_PORT}" --db_name=mauticinstall --db_user="${DB_USER}" --db_password="${DB_PASSWD}" \
+            --admin_firstname=Test --admin_lastname=Admin --admin_username=admin --admin_email=admin@example.com --admin_password="$(openssl rand -hex 16)"
+          php bin/console mautic:plugins:reload --env=prod
+          mysql --protocol=tcp -h "${DB_HOST}" -P "${DB_PORT}" -u "${DB_USER}" mauticinstall -e 'SELECT client_id, user_id FROM better_api_client_owners'
+
+  checks:
+    name: Static checks on Mautic ${{ needs.latest.outputs.version73 }}
+    needs: latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      database:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: mautictest
+        ports:
+          - 3306
+        options: >-
+          --tmpfs=/var/lib/mysql
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Check out Mautic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: mautic/mautic
+          ref: ${{ needs.latest.outputs.version73 }}
+          persist-credentials: false
+
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ${{ env.PLUGIN_DIR }}
+          persist-credentials: false
+
+      - name: Set up Mautic
+        uses: ./plugins/BetterApiBundle/.github/actions/setup-mautic
+
+      - name: Code style (PHP-CS-Fixer)
+        run: php bin/php-cs-fixer fix --config "${PLUGIN_DIR}/.php-cs-fixer.php" --dry-run --diff
+
+      - name: Cyclomatic complexity (PHP_CodeSniffer)
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/phpcs.phar" "https://github.com/PHPCSStandards/PHP_CodeSniffer/releases/download/${PHPCS_VERSION}/phpcs.phar"
+          echo "${PHPCS_SHA256}  ${RUNNER_TEMP}/phpcs.phar" | sha256sum --check --strict
+          cd "${PLUGIN_DIR}" && php "${RUNNER_TEMP}/phpcs.phar" --standard=phpcs.xml.dist
+
+      - name: PHPStan
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+          APP_DEBUG: '1'
+        run: |
+          php bin/console cache:warmup --env=test
+          php bin/phpstan analyse -c "${PLUGIN_DIR}/phpstan.neon" --no-progress
+
+      - name: Feature steps (Codeception)
+        run: |
+          snippets="$(php bin/codecept gherkin:snippets features -c "${PLUGIN_DIR}/codeception.yml")"
+          echo "${snippets}"
+          grep --quiet 'All Gherkin steps are defined' <<< "${snippets}"
+
+  mutation:
+    name: Mutation tests on Mautic ${{ needs.latest.outputs.version73 }}
+    needs: latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      database:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
+          MYSQL_DATABASE: mautictest
+        ports:
+          - 3306
+        options: >-
+          --tmpfs=/var/lib/mysql
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Check out Mautic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: mautic/mautic
+          ref: ${{ needs.latest.outputs.version73 }}
+          persist-credentials: false
+
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ${{ env.PLUGIN_DIR }}
+          persist-credentials: false
+
+      - name: Set up Mautic
+        uses: ./plugins/BetterApiBundle/.github/actions/setup-mautic
+        with:
+          coverage: pcov
+
+      - name: Build Mautic's stylesheet
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: php bin/console sass:build --env=test
+
+      - name: Give each Infection worker its own database and local config
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: |
+          for worker in $(seq 1 "${INFECTION_THREADS}"); do
+            mysql --protocol=tcp -h "${DB_HOST}" -P "${DB_PORT}" -u "${DB_USER}" -e "CREATE DATABASE IF NOT EXISTS ${DB_NAME}_${worker}"
+          done
+          cp "${PLUGIN_DIR}/.github/mutation/paths_local.php" config/paths_local.php
+
+      - name: Infection
+        timeout-minutes: 15
+        env:
+          DB_PORT: ${{ job.services.database.ports['3306'] }}
+        run: |
+          curl -fsSL -o "${RUNNER_TEMP}/infection.phar" "https://github.com/infection/infection/releases/download/${INFECTION_VERSION}/infection.phar"
+          echo "${INFECTION_SHA256}  ${RUNNER_TEMP}/infection.phar" | sha256sum --check --strict
+          php "${RUNNER_TEMP}/infection.phar" --configuration="${PLUGIN_DIR}/infection.json5" --threads="${INFECTION_THREADS}" --no-progress --with-uncovered --initial-tests-php-options="-d pcov.enabled=1 -d pcov.directory=${PLUGIN_DIR}"

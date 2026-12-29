@@ -1,0 +1,27 @@
+{
+    "name": "metricool/mautic-better-api",
+    "description": "Gives every Mautic API credential a role and an owner that an Administrator chooses",
+    "type": "mautic-plugin",
+    "license": "GPL-3.0-or-later",
+    "keywords": ["mautic", "plugin", "api", "credentials", "oauth2", "roles"],
+    "homepage": "https://github.com/metricool/mautic-better-api",
+    "require": {
+        "php": ">=8.2 <8.5",
+        "mautic/core-lib": "^7.2"
+    },
+    "extra": {
+        "install-directory-name": "BetterApiBundle"
+    },
+    "autoload": {
+        "psr-4": {
+            "MauticPlugin\\BetterApiBundle\\": ""
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "MauticPlugin\\BetterApiBundle\\Tests\\": "Tests"
+        }
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}
